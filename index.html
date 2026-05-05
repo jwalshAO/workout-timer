@@ -1,0 +1,1103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover" />
+  <title>Workout Timer</title>
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="Timer" />
+  <meta name="theme-color" content="#ffffff" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      background: #f8fafc;
+      color: #0f172a;
+      -webkit-touch-callout: none;
+    }
+    button, .pill, .row, .ex-name, .countdown, h1, label {
+      -webkit-user-select: none;
+      user-select: none;
+    }
+    #app { width: 100%; min-height: 100vh; }
+    .tabular { font-variant-numeric: tabular-nums; }
+    .safe-bottom { padding-bottom: max(env(safe-area-inset-bottom), 16px); }
+    .safe-top { padding-top: max(env(safe-area-inset-top), 16px); }
+    input, textarea { -webkit-user-select: text; user-select: text; }
+    button { -webkit-tap-highlight-color: transparent; }
+    .work-bg { background: linear-gradient(180deg, #16a34a 0%, #15803d 100%); }
+    .rest-bg { background: linear-gradient(180deg, #f59e0b 0%, #d97706 100%); }
+    .cycle-bg { background: linear-gradient(180deg, #ea580c 0%, #c2410c 100%); }
+    .done-bg { background: linear-gradient(180deg, #2563eb 0%, #1d4ed8 100%); }
+    .countdown { font-size: 9rem; line-height: 1; font-weight: 800; letter-spacing: -0.05em; }
+    @media (min-width: 640px) { .countdown { font-size: 12rem; } }
+    .ex-name { font-size: 2.25rem; line-height: 1.1; font-weight: 700; }
+    @media (min-width: 640px) { .ex-name { font-size: 3rem; } }
+    .pill { display: inline-flex; align-items: center; padding: 0.25rem 0.75rem; border-radius: 9999px; font-size: 0.75rem; font-weight: 600; }
+    .btn-primary { background: #0f172a; color: white; }
+    .btn-primary:active { background: #334155; }
+    .card { background: white; border-radius: 1rem; box-shadow: 0 1px 2px rgba(0,0,0,0.04), 0 1px 3px rgba(0,0,0,0.06); }
+    .row { display: flex; align-items: center; gap: 0.75rem; padding: 0.875rem 1rem; }
+    .row + .row { border-top: 1px solid #f1f5f9; }
+    .icon-btn { width: 2.5rem; height: 2.5rem; border-radius: 9999px; display: inline-flex; align-items: center; justify-content: center; }
+    .icon-btn:active { background: rgba(255,255,255,0.2); }
+    .check { width: 1.5rem; height: 1.5rem; border: 2px solid #cbd5e1; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; flex: none; }
+    .check.on { background: #0f172a; border-color: #0f172a; color: white; }
+    select, input[type=number], input[type=text] { background: white; border: 1px solid #e2e8f0; border-radius: 0.5rem; padding: 0.5rem 0.75rem; font-size: 1rem; }
+    input[type=range] { accent-color: #0f172a; }
+    .grip { color: #cbd5e1; cursor: grab; touch-action: none; }
+    .dragging { opacity: 0.4; }
+    .drop-target { border-top: 2px solid #0f172a; }
+  </style>
+</head>
+<body>
+  <div id="app" class="min-h-screen"></div>
+  <script>
+  // ============================================================
+  //  STATE
+  // ============================================================
+  const STORAGE_KEY = 'workout-timer-v1';
+
+  function uid() {
+    return Math.random().toString(36).slice(2, 10);
+  }
+
+  function seedDefaults() {
+    const seed = ['Push-ups', 'Squats', 'Lunges', 'Plank', 'Burpees', 'Mountain Climbers', 'Sit-ups', 'Jumping Jacks'];
+    return {
+      exercises: seed.map(name => ({ id: uid(), name })),
+      workouts: [],
+      settings: { voiceURI: null, rate: 1.0, beeps: true },
+    };
+  }
+
+  function loadStored() {
+    try {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return seedDefaults();
+      const data = JSON.parse(raw);
+      // Migrate workouts that lack cycleRestSeconds
+      const workouts = (data.workouts || []).map(w => ({
+        cycleRestSeconds: 45,
+        ...w,
+      }));
+      return {
+        exercises: data.exercises || [],
+        workouts,
+        settings: { voiceURI: null, rate: 1.0, beeps: true, ...(data.settings || {}) },
+      };
+    } catch {
+      return seedDefaults();
+    }
+  }
+
+  const stored = loadStored();
+  const state = {
+    view: 'workouts',
+    exercises: stored.exercises,
+    workouts: stored.workouts,
+    settings: stored.settings,
+    builder: null,
+    preview: null,
+    run: null,
+  };
+
+  function persist() {
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      exercises: state.exercises,
+      workouts: state.workouts,
+      settings: state.settings,
+    }));
+  }
+
+  // ============================================================
+  //  VOICE
+  // ============================================================
+  let voices = [];
+  function loadVoices() {
+    voices = window.speechSynthesis ? speechSynthesis.getVoices() : [];
+    // First-run smart default: prefer high-quality local English voices
+    if (!state.settings.voiceURI && voices.length) {
+      const preferences = ['Samantha', 'Karen', 'Daniel', 'Moira', 'Tessa', 'Fiona', 'Alex', 'Aaron', 'Nicky', 'Allison'];
+      let pick = null;
+      for (const name of preferences) {
+        pick = voices.find(v => v.lang.startsWith('en') && v.localService && v.name.includes(name));
+        if (pick) break;
+      }
+      if (!pick) pick = voices.find(v => v.lang.startsWith('en') && v.localService);
+      if (!pick) pick = voices.find(v => v.lang.startsWith('en'));
+      if (pick) {
+        state.settings.voiceURI = pick.voiceURI;
+        persist();
+      }
+    }
+    if (state.view === 'settings') render();
+  }
+  if (window.speechSynthesis) {
+    speechSynthesis.onvoiceschanged = loadVoices;
+    loadVoices();
+  }
+
+  function pickedVoice() {
+    return voices.find(v => v.voiceURI === state.settings.voiceURI) || voices.find(v => v.default) || voices[0];
+  }
+
+  function speak(text, { interrupt = false } = {}) {
+    if (!window.speechSynthesis) return;
+    if (interrupt) speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    const v = pickedVoice();
+    if (v) u.voice = v;
+    u.rate = state.settings.rate || 1.0;
+    u.pitch = 1.0;
+    u.volume = 1.0;
+    speechSynthesis.speak(u);
+  }
+
+  // iOS Safari quirk: speech synthesis can stall after backgrounding or
+  // long pauses. This periodic resume ping keeps the queue alive.
+  setInterval(() => {
+    if (window.speechSynthesis && speechSynthesis.speaking && !speechSynthesis.paused) {
+      speechSynthesis.pause();
+      speechSynthesis.resume();
+    }
+  }, 10000);
+
+  // ============================================================
+  //  BEEPS (Web Audio)
+  // ============================================================
+  let audioCtx = null;
+  function ensureAudio() {
+    try {
+      if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state === 'suspended') audioCtx.resume();
+    } catch (e) { /* unsupported */ }
+  }
+  function beep(freq, durationMs, volume = 0.35) {
+    if (!audioCtx) return;
+    const now = audioCtx.currentTime;
+    const osc = audioCtx.createOscillator();
+    const gain = audioCtx.createGain();
+    osc.type = 'sine';
+    osc.frequency.value = freq;
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(volume, now + 0.015);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + durationMs / 1000);
+    osc.connect(gain);
+    gain.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + durationMs / 1000 + 0.05);
+  }
+  function shortBeep() { beep(880, 150); }
+  function longBeep()  { beep(560, 650, 0.45); }
+
+  // ============================================================
+  //  WAKE LOCK
+  // ============================================================
+  let wakeLock = null;
+  async function requestWakeLock() {
+    try {
+      if ('wakeLock' in navigator) {
+        wakeLock = await navigator.wakeLock.request('screen');
+      }
+    } catch (e) { /* not supported */ }
+  }
+  function releaseWakeLock() {
+    if (wakeLock) { try { wakeLock.release(); } catch {} wakeLock = null; }
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && state.view === 'run' && !wakeLock) {
+      requestWakeLock();
+    }
+  });
+
+  // ============================================================
+  //  ROUTING
+  // ============================================================
+  function setView(view) { state.view = view; render(); }
+
+  // ============================================================
+  //  HELPERS
+  // ============================================================
+  function fmt(seconds) {
+    seconds = Math.max(0, Math.round(seconds));
+    const m = Math.floor(seconds / 60);
+    const s = seconds % 60;
+    return `${m}:${s.toString().padStart(2, '0')}`;
+  }
+
+  function totalSeconds(workout) {
+    const N = workout.exerciseIds.length;
+    const C = workout.cycles;
+    if (N === 0 || C === 0) return 0;
+    const work = N * C * workout.workSeconds;
+    const inCycleRests = C * Math.max(0, N - 1) * workout.restSeconds;
+    const interCycleRests = Math.max(0, C - 1) * (workout.cycleRestSeconds || 0);
+    return work + inCycleRests + interCycleRests;
+  }
+
+  function findExercise(id) {
+    return state.exercises.find(e => e.id === id);
+  }
+
+  function exerciseName(id) {
+    const e = findExercise(id);
+    return e ? e.name : '(deleted)';
+  }
+
+  // ============================================================
+  //  RENDER
+  // ============================================================
+  function render() {
+    const app = document.getElementById('app');
+    app.innerHTML = '';
+    switch (state.view) {
+      case 'workouts': renderWorkouts(app); break;
+      case 'exercises': renderExercises(app); break;
+      case 'builder': renderBuilder(app); break;
+      case 'preview': renderPreview(app); break;
+      case 'settings': renderSettings(app); break;
+      case 'run': renderRun(app); break;
+    }
+  }
+
+  function header(title, opts = {}) {
+    const div = document.createElement('div');
+    div.className = 'safe-top px-4 pt-4 pb-3 flex items-center gap-2';
+    if (opts.back) {
+      const b = document.createElement('button');
+      b.className = 'icon-btn -ml-2 text-slate-700';
+      b.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M15 18l-6-6 6-6"/></svg>';
+      b.onclick = opts.back;
+      div.appendChild(b);
+    }
+    const h = document.createElement('h1');
+    h.className = 'text-2xl font-bold flex-1';
+    h.textContent = title;
+    div.appendChild(h);
+    if (opts.right) div.appendChild(opts.right);
+    return div;
+  }
+
+  function tabBar(active) {
+    const bar = document.createElement('div');
+    bar.className = 'fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 safe-bottom px-4 pt-2 flex justify-around';
+    const items = [
+      { id: 'workouts', label: 'Workouts', icon: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="10 8 16 12 10 16 10 8" fill="currentColor"/></svg>' },
+      { id: 'exercises', label: 'Exercises', icon: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="6.5" y1="6.5" x2="17.5" y2="17.5"/><circle cx="4" cy="9" r="2"/><circle cx="4" cy="15" r="2"/><circle cx="20" cy="9" r="2"/><circle cx="20" cy="15" r="2"/></svg>' },
+      { id: 'settings', label: 'Voice', icon: '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5L6 9H2v6h4l5 4V5z"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>' },
+    ];
+    items.forEach(it => {
+      const b = document.createElement('button');
+      b.className = 'flex flex-col items-center gap-0.5 py-1 px-3 ' + (active === it.id ? 'text-slate-900' : 'text-slate-400');
+      b.innerHTML = `${it.icon}<span class="text-[10px] font-medium">${it.label}</span>`;
+      b.onclick = () => setView(it.id);
+      bar.appendChild(b);
+    });
+    return bar;
+  }
+
+  // ----- WORKOUTS LIST -----
+  function renderWorkouts(app) {
+    const newBtn = document.createElement('button');
+    newBtn.className = 'icon-btn text-slate-700';
+    newBtn.innerHTML = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+    newBtn.onclick = () => {
+      state.builder = { id: null, name: '', exerciseIds: [], workSeconds: 40, restSeconds: 25, cycles: 1, cycleRestSeconds: 45 };
+      setView('builder');
+    };
+    app.appendChild(header('Workouts', { right: newBtn }));
+
+    const wrap = document.createElement('div');
+    wrap.className = 'px-4 pb-32';
+
+    if (state.workouts.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'text-center py-16 text-slate-500';
+      empty.innerHTML = `
+        <div class="text-5xl mb-3">⏱</div>
+        <p class="text-lg font-medium text-slate-700 mb-1">No workouts yet</p>
+        <p class="text-sm">Tap + to build your first one.</p>
+      `;
+      wrap.appendChild(empty);
+    } else {
+      const list = document.createElement('div');
+      list.className = 'card overflow-hidden';
+      state.workouts.forEach(w => {
+        const row = document.createElement('button');
+        row.className = 'row w-full text-left';
+        row.innerHTML = `
+          <div class="flex-1 min-w-0">
+            <div class="font-semibold truncate">${escapeHtml(w.name || 'Untitled')}</div>
+            <div class="text-sm text-slate-500">${w.exerciseIds.length} exercises · ${w.cycles} cycle${w.cycles>1?'s':''} · ${fmt(totalSeconds(w))}</div>
+          </div>
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="text-slate-300"><polyline points="9 18 15 12 9 6"/></svg>
+        `;
+        row.onclick = () => {
+          state.preview = w.id;
+          setView('preview');
+        };
+        list.appendChild(row);
+      });
+      wrap.appendChild(list);
+    }
+
+    app.appendChild(wrap);
+    app.appendChild(tabBar('workouts'));
+  }
+
+  // ----- PREVIEW -----
+  function renderPreview(app) {
+    const w = state.workouts.find(x => x.id === state.preview);
+    if (!w) { setView('workouts'); return; }
+
+    const editBtn = document.createElement('button');
+    editBtn.className = 'icon-btn text-slate-700';
+    editBtn.innerHTML = '<svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
+    editBtn.onclick = () => {
+      state.builder = JSON.parse(JSON.stringify(w));
+      setView('builder');
+    };
+    app.appendChild(header(w.name || 'Workout', { back: () => setView('workouts'), right: editBtn }));
+
+    const wrap = document.createElement('div');
+    wrap.className = 'px-4 pb-40';
+
+    const stats = document.createElement('div');
+    stats.className = 'card p-4 mb-4 grid grid-cols-3 gap-2 text-center';
+    stats.innerHTML = `
+      <div><div class="text-2xl font-bold tabular">${w.exerciseIds.length}</div><div class="text-xs text-slate-500 uppercase tracking-wide">Exercises</div></div>
+      <div><div class="text-2xl font-bold tabular">${w.cycles}</div><div class="text-xs text-slate-500 uppercase tracking-wide">Cycle${w.cycles>1?'s':''}</div></div>
+      <div><div class="text-2xl font-bold tabular">${fmt(totalSeconds(w))}</div><div class="text-xs text-slate-500 uppercase tracking-wide">Total</div></div>
+    `;
+    wrap.appendChild(stats);
+
+    const timing = document.createElement('div');
+    timing.className = 'card p-4 mb-4 flex justify-around text-center';
+    timing.innerHTML = `
+      <div><div class="text-xl font-bold tabular text-emerald-600">${w.workSeconds}s</div><div class="text-xs text-slate-500">Work</div></div>
+      <div><div class="text-xl font-bold tabular text-amber-600">${w.restSeconds}s</div><div class="text-xs text-slate-500">Rest</div></div>
+      ${w.cycles > 1 ? `<div><div class="text-xl font-bold tabular text-orange-600">${w.cycleRestSeconds || 0}s</div><div class="text-xs text-slate-500">Cycle Rest</div></div>` : ''}
+    `;
+    wrap.appendChild(timing);
+
+    const list = document.createElement('div');
+    list.className = 'card overflow-hidden';
+    w.exerciseIds.forEach((id, i) => {
+      const row = document.createElement('div');
+      row.className = 'row';
+      row.innerHTML = `
+        <div class="w-7 text-slate-400 text-sm font-semibold tabular">${i+1}</div>
+        <div class="flex-1 font-medium">${escapeHtml(exerciseName(id))}</div>
+      `;
+      list.appendChild(row);
+    });
+    wrap.appendChild(list);
+    app.appendChild(wrap);
+
+    const startBar = document.createElement('div');
+    startBar.className = 'fixed bottom-0 left-0 right-0 bg-white border-t border-slate-200 safe-bottom px-4 pt-3';
+    const startBtn = document.createElement('button');
+    startBtn.className = 'w-full btn-primary text-lg font-semibold py-4 rounded-2xl';
+    startBtn.textContent = 'Start Workout';
+    startBtn.onclick = () => beginRun(w);
+    startBar.appendChild(startBtn);
+    app.appendChild(startBar);
+  }
+
+  // ----- BUILDER -----
+  function renderBuilder(app) {
+    const b = state.builder;
+
+    const saveBtn = document.createElement('button');
+    saveBtn.className = 'text-slate-900 font-semibold px-2';
+    saveBtn.textContent = 'Save';
+    saveBtn.onclick = saveBuilder;
+    app.appendChild(header(b.id ? 'Edit Workout' : 'New Workout', {
+      back: () => { state.builder = null; setView(b.id ? 'preview' : 'workouts'); },
+      right: saveBtn,
+    }));
+
+    const wrap = document.createElement('div');
+    wrap.className = 'px-4 pb-32 space-y-4';
+
+    // Name
+    const nameCard = document.createElement('div');
+    nameCard.className = 'card p-4';
+    nameCard.innerHTML = `<label class="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">Name</label>`;
+    const nameInput = document.createElement('input');
+    nameInput.type = 'text';
+    nameInput.value = b.name;
+    nameInput.placeholder = 'e.g. Morning Circuit';
+    nameInput.className = 'w-full text-lg';
+    nameInput.oninput = () => { b.name = nameInput.value; };
+    nameCard.appendChild(nameInput);
+    wrap.appendChild(nameCard);
+
+    // Timing
+    const timingCard = document.createElement('div');
+    timingCard.className = 'card p-4 space-y-3';
+    timingCard.innerHTML = `<div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Timing</div>`;
+    timingCard.appendChild(numStepper('Work seconds', b.workSeconds, 5, 600, v => { b.workSeconds = v; updateTotal(); }));
+    timingCard.appendChild(numStepper('Rest seconds', b.restSeconds, 0, 600, v => { b.restSeconds = v; updateTotal(); }));
+    timingCard.appendChild(numStepper('Cycles', b.cycles, 1, 50, v => { b.cycles = v; updateTotal(); }));
+    timingCard.appendChild(numStepper('Cycle rest seconds', b.cycleRestSeconds || 0, 0, 600, v => { b.cycleRestSeconds = v; updateTotal(); }));
+    wrap.appendChild(timingCard);
+
+    // Total
+    const totalCard = document.createElement('div');
+    totalCard.className = 'card p-4 flex items-center justify-between';
+    totalCard.innerHTML = `<span class="font-semibold">Total time</span><span id="total-display" class="text-2xl font-bold tabular">${fmt(totalSeconds(b))}</span>`;
+    wrap.appendChild(totalCard);
+    function updateTotal() {
+      const el = document.getElementById('total-display');
+      if (el) el.textContent = fmt(totalSeconds(b));
+    }
+
+    // Selected exercises (in order, draggable)
+    const selectedCard = document.createElement('div');
+    selectedCard.className = 'card overflow-hidden';
+    const selHeader = document.createElement('div');
+    selHeader.className = 'px-4 pt-4 pb-2 flex items-center justify-between';
+    selHeader.innerHTML = `<div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Selected (${b.exerciseIds.length})</div>`;
+    selectedCard.appendChild(selHeader);
+
+    const selList = document.createElement('div');
+    selList.id = 'selected-list';
+    if (b.exerciseIds.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'px-4 py-6 text-center text-sm text-slate-400';
+      empty.textContent = 'Tap exercises below to add them';
+      selList.appendChild(empty);
+    } else {
+      b.exerciseIds.forEach((id, i) => {
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.draggable = true;
+        row.dataset.idx = i;
+        row.innerHTML = `
+          <span class="grip">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.5"/><circle cx="15" cy="6" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="18" r="1.5"/><circle cx="15" cy="18" r="1.5"/></svg>
+          </span>
+          <div class="w-6 text-slate-400 text-sm font-semibold tabular">${i+1}</div>
+          <div class="flex-1 font-medium truncate">${escapeHtml(exerciseName(id))}</div>
+        `;
+        const upBtn = document.createElement('button');
+        upBtn.className = 'icon-btn text-slate-400';
+        upBtn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="18 15 12 9 6 15"/></svg>';
+        upBtn.disabled = i === 0;
+        upBtn.style.opacity = i === 0 ? '0.3' : '1';
+        upBtn.onclick = () => { if (i > 0) { [b.exerciseIds[i-1], b.exerciseIds[i]] = [b.exerciseIds[i], b.exerciseIds[i-1]]; render(); } };
+        const downBtn = document.createElement('button');
+        downBtn.className = 'icon-btn text-slate-400';
+        downBtn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
+        downBtn.disabled = i === b.exerciseIds.length - 1;
+        downBtn.style.opacity = i === b.exerciseIds.length - 1 ? '0.3' : '1';
+        downBtn.onclick = () => { if (i < b.exerciseIds.length - 1) { [b.exerciseIds[i+1], b.exerciseIds[i]] = [b.exerciseIds[i], b.exerciseIds[i+1]]; render(); } };
+        const delBtn = document.createElement('button');
+        delBtn.className = 'icon-btn text-rose-500';
+        delBtn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+        delBtn.onclick = () => { b.exerciseIds.splice(i, 1); render(); };
+        row.appendChild(upBtn);
+        row.appendChild(downBtn);
+        row.appendChild(delBtn);
+        selList.appendChild(row);
+      });
+    }
+    selectedCard.appendChild(selList);
+    wrap.appendChild(selectedCard);
+
+    // Library to add from
+    const libCard = document.createElement('div');
+    libCard.className = 'card overflow-hidden';
+    const libHeader = document.createElement('div');
+    libHeader.className = 'px-4 pt-4 pb-2 flex items-center justify-between';
+    libHeader.innerHTML = `<div class="text-xs font-semibold uppercase tracking-wide text-slate-500">Add Exercises</div>`;
+    const manageBtn = document.createElement('button');
+    manageBtn.className = 'text-xs font-semibold text-slate-500';
+    manageBtn.textContent = 'Manage Library';
+    manageBtn.onclick = () => setView('exercises');
+    libHeader.appendChild(manageBtn);
+    libCard.appendChild(libHeader);
+
+    if (state.exercises.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'px-4 py-6 text-center text-sm text-slate-400';
+      empty.textContent = 'No exercises in your library. Tap "Manage Library" to add some.';
+      libCard.appendChild(empty);
+    } else {
+      state.exercises.forEach(e => {
+        const row = document.createElement('button');
+        row.className = 'row w-full text-left';
+        row.innerHTML = `
+          <span class="text-slate-900">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+          </span>
+          <div class="flex-1 font-medium">${escapeHtml(e.name)}</div>
+        `;
+        row.onclick = () => { b.exerciseIds.push(e.id); render(); };
+        libCard.appendChild(row);
+      });
+    }
+    wrap.appendChild(libCard);
+
+    app.appendChild(wrap);
+
+    function refresh() { /* placeholder for live updates already handled */ }
+  }
+
+  function numStepper(label, value, min, max, onChange) {
+    const wrap = document.createElement('div');
+    wrap.className = 'flex items-center justify-between';
+    wrap.innerHTML = `<span class="font-medium">${label}</span>`;
+    const ctrl = document.createElement('div');
+    ctrl.className = 'flex items-center gap-2';
+    const minus = document.createElement('button');
+    minus.className = 'w-9 h-9 rounded-full bg-slate-100 text-slate-700 font-bold text-xl';
+    minus.textContent = '−';
+    const plus = document.createElement('button');
+    plus.className = 'w-9 h-9 rounded-full bg-slate-100 text-slate-700 font-bold text-xl';
+    plus.textContent = '+';
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.value = value;
+    input.min = min; input.max = max;
+    input.className = 'w-16 text-center font-semibold tabular';
+    const step = (delta) => {
+      const cur = parseInt(input.value, 10) || 0;
+      const next = Math.max(min, Math.min(max, cur + delta));
+      input.value = next;
+      onChange(next);
+    };
+    const inc = label === 'Cycles' ? 1 : 5;
+    minus.onclick = () => step(-inc);
+    plus.onclick = () => step(inc);
+    input.oninput = () => {
+      const v = parseInt(input.value, 10);
+      if (!isNaN(v)) onChange(Math.max(min, Math.min(max, v)));
+    };
+    ctrl.appendChild(minus);
+    ctrl.appendChild(input);
+    ctrl.appendChild(plus);
+    wrap.appendChild(ctrl);
+    return wrap;
+  }
+
+  let _saving = false;
+  function saveBuilder() {
+    if (_saving) return;
+    const b = state.builder;
+    if (!b) return;
+    if (!b.name.trim()) {
+      alert('Give your workout a name.');
+      return;
+    }
+    if (b.exerciseIds.length === 0) {
+      alert('Add at least one exercise.');
+      return;
+    }
+    _saving = true;
+    try {
+      if (b.id) {
+        const idx = state.workouts.findIndex(w => w.id === b.id);
+        if (idx >= 0) state.workouts[idx] = { ...b };
+      } else {
+        const newId = uid();
+        b.id = newId; // mark as saved so a stray re-click edits instead of duplicating
+        state.workouts.push({ ...b });
+        state.preview = newId;
+      }
+      persist();
+      state.builder = null;
+      setView('preview');
+    } finally {
+      _saving = false;
+    }
+  }
+
+  // ----- EXERCISES LIBRARY -----
+  function renderExercises(app) {
+    const addBtn = document.createElement('button');
+    addBtn.className = 'icon-btn text-slate-700';
+    addBtn.innerHTML = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
+    addBtn.onclick = () => {
+      const name = prompt('Exercise name:');
+      if (name && name.trim()) {
+        state.exercises.push({ id: uid(), name: name.trim() });
+        persist();
+        render();
+      }
+    };
+    app.appendChild(header('Exercises', { right: addBtn }));
+
+    const wrap = document.createElement('div');
+    wrap.className = 'px-4 pb-32';
+
+    if (state.exercises.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'text-center py-16 text-slate-500';
+      empty.innerHTML = `<p class="text-lg font-medium text-slate-700 mb-1">Your library is empty</p><p class="text-sm">Tap + to add an exercise.</p>`;
+      wrap.appendChild(empty);
+    } else {
+      const list = document.createElement('div');
+      list.className = 'card overflow-hidden';
+      state.exercises.forEach(e => {
+        const row = document.createElement('div');
+        row.className = 'row';
+        row.innerHTML = `<div class="flex-1 font-medium truncate">${escapeHtml(e.name)}</div>`;
+        const editBtn = document.createElement('button');
+        editBtn.className = 'icon-btn text-slate-400';
+        editBtn.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
+        editBtn.onclick = () => {
+          const next = prompt('Exercise name:', e.name);
+          if (next && next.trim()) { e.name = next.trim(); persist(); render(); }
+        };
+        const delBtn = document.createElement('button');
+        delBtn.className = 'icon-btn text-rose-500';
+        delBtn.innerHTML = '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+        delBtn.onclick = () => {
+          if (confirm(`Delete "${e.name}"? Existing workouts using it will show "(deleted)".`)) {
+            state.exercises = state.exercises.filter(x => x.id !== e.id);
+            persist();
+            render();
+          }
+        };
+        row.appendChild(editBtn);
+        row.appendChild(delBtn);
+        list.appendChild(row);
+      });
+      wrap.appendChild(list);
+    }
+    app.appendChild(wrap);
+    app.appendChild(tabBar('exercises'));
+  }
+
+  // ----- SETTINGS -----
+  function renderSettings(app) {
+    app.appendChild(header('Voice'));
+
+    const wrap = document.createElement('div');
+    wrap.className = 'px-4 pb-32 space-y-4';
+
+    const englishVoices = voices.filter(v => v.lang.startsWith('en'));
+    const otherVoices = voices.filter(v => !v.lang.startsWith('en'));
+    const sortedVoices = [...englishVoices, ...otherVoices];
+
+    const voiceCard = document.createElement('div');
+    voiceCard.className = 'card p-4';
+    voiceCard.innerHTML = `<label class="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">Voice</label>`;
+    const select = document.createElement('select');
+    select.className = 'w-full';
+    if (sortedVoices.length === 0) {
+      const opt = document.createElement('option');
+      opt.textContent = 'Loading voices…';
+      select.appendChild(opt);
+    } else {
+      sortedVoices.forEach(v => {
+        const opt = document.createElement('option');
+        opt.value = v.voiceURI;
+        opt.textContent = `${v.name} (${v.lang})${v.default ? ' — default' : ''}`;
+        if (v.voiceURI === state.settings.voiceURI) opt.selected = true;
+        select.appendChild(opt);
+      });
+    }
+    select.onchange = () => { state.settings.voiceURI = select.value; persist(); };
+    voiceCard.appendChild(select);
+
+    const help = document.createElement('p');
+    help.className = 'text-xs text-slate-500 mt-3 leading-relaxed';
+    help.innerHTML = `On iPhone, get higher-quality voices in <span class="font-medium">Settings → Accessibility → Spoken Content → Voices → English</span>. Download a <em>Premium</em> or <em>Enhanced</em> voice (e.g. Samantha Premium, Evan Premium), then return here and pick it. Note: Siri voices aren't available to web apps — Premium/Enhanced are the best you can get.`;
+    voiceCard.appendChild(help);
+    wrap.appendChild(voiceCard);
+
+    const rateCard = document.createElement('div');
+    rateCard.className = 'card p-4';
+    rateCard.innerHTML = `<label class="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">Speech rate <span id="rate-val" class="text-slate-700 ml-1">${(state.settings.rate||1).toFixed(2)}×</span></label>`;
+    const rate = document.createElement('input');
+    rate.type = 'range'; rate.min = '0.7'; rate.max = '1.5'; rate.step = '0.05';
+    rate.value = state.settings.rate || 1.0;
+    rate.className = 'w-full';
+    rate.oninput = () => {
+      state.settings.rate = parseFloat(rate.value);
+      document.getElementById('rate-val').textContent = `${state.settings.rate.toFixed(2)}×`;
+      persist();
+    };
+    rateCard.appendChild(rate);
+    wrap.appendChild(rateCard);
+
+    const testCard = document.createElement('div');
+    testCard.className = 'card p-4';
+    const testBtn = document.createElement('button');
+    testBtn.className = 'w-full btn-primary py-3 rounded-xl font-semibold';
+    testBtn.textContent = 'Test Voice';
+    testBtn.onclick = () => {
+      ensureAudio();
+      // End-of-work countdown leading into rest
+      speak('Three', { interrupt: true });
+      setTimeout(() => speak('Two', { interrupt: true }), 1000);
+      setTimeout(() => speak('One', { interrupt: true }), 2000);
+      setTimeout(() => speak('Up next, squats'), 3000);
+      // (silent rest happens — short demo gap)
+      // End-of-rest preamble + countdown leading into work
+      setTimeout(() => speak('Up next, pushups, starting in', { interrupt: true }), 6000);
+      setTimeout(() => speak('Three', { interrupt: true }), 8000);
+      setTimeout(() => speak('Two', { interrupt: true }), 9000);
+      setTimeout(() => speak('One', { interrupt: true }), 10000);
+    };
+    testCard.appendChild(testBtn);
+    wrap.appendChild(testCard);
+
+    app.appendChild(wrap);
+    app.appendChild(tabBar('settings'));
+  }
+
+  // ============================================================
+  //  RUN
+  // ============================================================
+  function beginRun(workout) {
+    // Phase kinds: 'preRoll' | 'work' | 'rest' (within cycle) | 'cycleRest' (between cycles)
+    const phases = [];
+    const N = workout.exerciseIds.length;
+    const C = workout.cycles;
+
+    // 5-second pre-roll before the very first exercise
+    // ("Up next, X, starting in" + spoken 3-2-1 countdown)
+    phases.push({
+      kind: 'preRoll',
+      nextExerciseId: workout.exerciseIds[0],
+      duration: 5,
+      cycle: 1,
+      idxInCycle: 1,
+    });
+
+    for (let c = 0; c < C; c++) {
+      for (let i = 0; i < N; i++) {
+        const id = workout.exerciseIds[i];
+        const isLastEx = i === N - 1;
+        const isLastCycle = c === C - 1;
+        phases.push({
+          kind: 'work',
+          exerciseId: id,
+          duration: workout.workSeconds,
+          cycle: c + 1,
+          idxInCycle: i + 1,
+        });
+        if (isLastEx && isLastCycle) {
+          // end of workout — no rest after
+        } else if (isLastEx) {
+          // end of cycle, more cycles to go — cycle rest, then next cycle starts
+          if ((workout.cycleRestSeconds || 0) > 0) {
+            phases.push({
+              kind: 'cycleRest',
+              nextExerciseId: workout.exerciseIds[0],
+              duration: workout.cycleRestSeconds,
+              cycle: c + 2,
+              idxInCycle: 1,
+            });
+          }
+        } else {
+          phases.push({
+            kind: 'rest',
+            nextExerciseId: workout.exerciseIds[i + 1],
+            duration: workout.restSeconds,
+            cycle: c + 1,
+            idxInCycle: i + 2,
+          });
+        }
+      }
+    }
+
+    state.run = {
+      workout,
+      phases,
+      phaseIdx: 0,
+      phaseStart: 0,
+      phaseEnd: 0,
+      paused: false,
+      pausedRemaining: 0,
+      announced: new Set(['m5']), // pre-roll preamble is fired below in user gesture
+      done: false,
+      lastTickSecond: -1,
+      timer: null,
+    };
+    setView('run');
+    requestWakeLock();
+    ensureAudio();
+
+    // Fire first announcement during the user-gesture (required to unlock iOS audio)
+    const first = phases[0];
+    speak(`Up next, ${exerciseName(first.nextExerciseId)}, starting in`, { interrupt: true });
+
+    // Initialise first phase WITHOUT clearing the pre-marked m5 flag
+    state.run.phaseStart = performance.now();
+    state.run.phaseEnd = state.run.phaseStart + first.duration * 1000;
+    state.run.lastTickSecond = -1;
+    render();
+
+    state.run.timer = setInterval(tick, 100);
+  }
+
+  function startPhase(idx) {
+    const r = state.run;
+    if (!r) return;
+    r.phaseIdx = idx;
+    const p = r.phases[idx];
+    r.phaseStart = performance.now();
+    r.phaseEnd = r.phaseStart + p.duration * 1000;
+    r.announced = new Set();
+    r.lastTickSecond = -1;
+    render();
+  }
+
+  function tick() {
+    const r = state.run;
+    if (!r || r.paused || r.done) return;
+    const now = performance.now();
+    const remainingMs = r.phaseEnd - now;
+    const remainingSec = Math.max(0, Math.ceil(remainingMs / 1000));
+    const p = r.phases[r.phaseIdx];
+
+    // 5-sec mark: preamble for non-work phases ("Up next, X, starting in")
+    if (remainingSec === 5 && !r.announced.has('m5') && p.duration >= 5
+        && (p.kind === 'preRoll' || p.kind === 'rest' || p.kind === 'cycleRest')) {
+      r.announced.add('m5');
+      speak(`Up next, ${exerciseName(p.nextExerciseId)}, starting in`, { interrupt: true });
+    }
+    // 3, 2, 1: spoken countdown for ALL phase kinds, paced 1 second apart
+    if (remainingSec === 3 && !r.announced.has('m3') && p.duration >= 4) {
+      r.announced.add('m3');
+      speak('Three', { interrupt: true });
+    }
+    if (remainingSec === 2 && !r.announced.has('m2') && p.duration >= 3) {
+      r.announced.add('m2');
+      speak('Two', { interrupt: true });
+    }
+    if (remainingSec === 1 && !r.announced.has('m1') && p.duration >= 2) {
+      r.announced.add('m1');
+      speak('One', { interrupt: true });
+    }
+
+    if (remainingSec !== r.lastTickSecond) {
+      r.lastTickSecond = remainingSec;
+      updateRunDisplay();
+    }
+
+    if (remainingMs <= 0) {
+      const nextIdx = r.phaseIdx + 1;
+
+      if (nextIdx >= r.phases.length) {
+        finishRun();
+      } else {
+        const next = r.phases[nextIdx];
+        // After end-of-work: announce what comes next (rest pauses are silent
+        // until their own 5-sec preamble at the end).
+        if (p.kind === 'work') {
+          if (next.kind === 'rest') {
+            speak(`Up next, ${exerciseName(next.nextExerciseId)}`);
+          } else if (next.kind === 'cycleRest') {
+            speak(`Rest for ${next.duration} seconds`);
+          }
+        }
+        // preRoll/rest/cycleRest → work: silent transition (the spoken "One"
+        // we just heard at remaining=1 IS the go signal; work begins now).
+        startPhase(nextIdx);
+      }
+    }
+  }
+
+  function finishRun() {
+    const r = state.run;
+    if (!r) return;
+    r.done = true;
+    if (r.timer) { clearInterval(r.timer); r.timer = null; }
+    speak('Workout complete. Nice work.', { interrupt: true });
+    releaseWakeLock();
+    render();
+  }
+
+  function pauseRun() {
+    const r = state.run;
+    if (!r || r.done) return;
+    r.paused = true;
+    r.pausedRemaining = r.phaseEnd - performance.now();
+    if (window.speechSynthesis) speechSynthesis.pause();
+    render();
+  }
+  function resumeRun() {
+    const r = state.run;
+    if (!r || r.done) return;
+    r.paused = false;
+    r.phaseStart = performance.now();
+    r.phaseEnd = r.phaseStart + r.pausedRemaining;
+    if (window.speechSynthesis) speechSynthesis.resume();
+    render();
+  }
+  function skipPhase() {
+    const r = state.run;
+    if (!r || r.done) return;
+    r.phaseEnd = performance.now();
+  }
+  function prevPhase() {
+    const r = state.run;
+    if (!r || r.done) return;
+    if (r.phaseIdx > 0) startPhase(r.phaseIdx - 1, true);
+    else startPhase(0, true);
+  }
+  function stopRun() {
+    if (!confirm('End workout?')) return;
+    const r = state.run;
+    if (r && r.timer) { clearInterval(r.timer); r.timer = null; }
+    if (window.speechSynthesis) speechSynthesis.cancel();
+    releaseWakeLock();
+    state.run = null;
+    setView(state.preview ? 'preview' : 'workouts');
+  }
+
+  function renderRun(app) {
+    const r = state.run;
+    if (!r) { setView('workouts'); return; }
+
+    const p = r.phases[r.phaseIdx];
+    let bgClass;
+    if (r.done) bgClass = 'done-bg';
+    else if (p.kind === 'work') bgClass = 'work-bg';
+    else if (p.kind === 'cycleRest') bgClass = 'cycle-bg';
+    else bgClass = 'rest-bg';
+
+    const screen = document.createElement('div');
+    screen.className = `min-h-screen text-white ${bgClass} flex flex-col`;
+
+    // Top bar
+    const top = document.createElement('div');
+    top.className = 'safe-top px-4 pt-3 pb-2 flex items-center';
+    const closeBtn = document.createElement('button');
+    closeBtn.className = 'icon-btn text-white/90';
+    closeBtn.innerHTML = '<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>';
+    closeBtn.onclick = stopRun;
+    top.appendChild(closeBtn);
+    const title = document.createElement('div');
+    title.className = 'flex-1 text-center font-semibold text-white/90 text-sm tracking-wide uppercase';
+    title.textContent = r.workout.name;
+    top.appendChild(title);
+    const spacer = document.createElement('div');
+    spacer.className = 'w-10';
+    top.appendChild(spacer);
+    screen.appendChild(top);
+
+    // Cycle / progress
+    const meta = document.createElement('div');
+    meta.className = 'px-4 text-center text-white/80 text-sm';
+    if (r.done) {
+      meta.textContent = 'Complete';
+    } else {
+      const N = r.workout.exerciseIds.length;
+      meta.textContent = `Cycle ${p.cycle} of ${r.workout.cycles}  ·  Exercise ${p.idxInCycle} of ${N}`;
+    }
+    screen.appendChild(meta);
+
+    // Big body
+    const body = document.createElement('div');
+    body.className = 'flex-1 flex flex-col items-center justify-center px-6 text-center';
+
+    if (r.done) {
+      body.innerHTML = `
+        <div class="text-6xl mb-4">🎉</div>
+        <div class="ex-name mb-2">Workout Complete</div>
+        <div class="text-white/80">${r.workout.name}</div>
+      `;
+    } else {
+      const labels = { work: 'WORK', rest: 'REST', cycleRest: 'CYCLE REST', preRoll: 'GET READY' };
+      const phaseLabel = document.createElement('div');
+      phaseLabel.className = 'pill bg-white/20 text-white mb-4';
+      phaseLabel.textContent = labels[p.kind] || '';
+      body.appendChild(phaseLabel);
+
+      const exName = document.createElement('div');
+      exName.className = 'ex-name mb-2';
+      if (p.kind === 'work') exName.textContent = exerciseName(p.exerciseId);
+      else if (p.kind === 'preRoll') exName.textContent = exerciseName(p.nextExerciseId);
+      else if (p.kind === 'cycleRest') exName.textContent = 'Cycle Rest';
+      else exName.textContent = 'Rest';
+      body.appendChild(exName);
+
+      if (p.kind === 'rest' || p.kind === 'cycleRest') {
+        const next = document.createElement('div');
+        next.className = 'text-white/80 text-lg';
+        const label = p.kind === 'cycleRest' ? 'Next cycle' : 'Next';
+        next.innerHTML = `${label}: <span class="font-semibold">${escapeHtml(exerciseName(p.nextExerciseId))}</span>`;
+        body.appendChild(next);
+      }
+
+      const cd = document.createElement('div');
+      cd.id = 'countdown';
+      cd.className = 'countdown tabular my-6';
+      cd.textContent = String(p.duration);
+      body.appendChild(cd);
+    }
+
+    screen.appendChild(body);
+
+    // Controls
+    if (!r.done) {
+      const ctrls = document.createElement('div');
+      ctrls.className = 'safe-bottom px-6 pb-2 flex items-center justify-around gap-4';
+
+      const prev = document.createElement('button');
+      prev.className = 'icon-btn text-white/90';
+      prev.style.width = '3.5rem'; prev.style.height = '3.5rem';
+      prev.innerHTML = '<svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 20 9 12 19 4 19 20"/><rect x="5" y="4" width="2.5" height="16"/></svg>';
+      prev.onclick = prevPhase;
+
+      const playBtn = document.createElement('button');
+      playBtn.className = 'rounded-full bg-white text-slate-900 flex items-center justify-center';
+      playBtn.style.width = '5rem'; playBtn.style.height = '5rem';
+      playBtn.innerHTML = r.paused
+        ? '<svg width="36" height="36" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>'
+        : '<svg width="36" height="36" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="4" width="4.5" height="16"/><rect x="13.5" y="4" width="4.5" height="16"/></svg>';
+      playBtn.onclick = () => r.paused ? resumeRun() : pauseRun();
+
+      const next = document.createElement('button');
+      next.className = 'icon-btn text-white/90';
+      next.style.width = '3.5rem'; next.style.height = '3.5rem';
+      next.innerHTML = '<svg width="32" height="32" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 4 15 12 5 20 5 4"/><rect x="16.5" y="4" width="2.5" height="16"/></svg>';
+      next.onclick = skipPhase;
+
+      ctrls.appendChild(prev);
+      ctrls.appendChild(playBtn);
+      ctrls.appendChild(next);
+      screen.appendChild(ctrls);
+    } else {
+      const doneBar = document.createElement('div');
+      doneBar.className = 'safe-bottom px-6 pb-4';
+      const back = document.createElement('button');
+      back.className = 'w-full bg-white text-slate-900 font-semibold py-4 rounded-2xl';
+      back.textContent = 'Done';
+      back.onclick = () => { state.run = null; setView(state.preview ? 'preview' : 'workouts'); };
+      doneBar.appendChild(back);
+      screen.appendChild(doneBar);
+    }
+
+    app.appendChild(screen);
+  }
+
+  function updateRunDisplay() {
+    const r = state.run;
+    if (!r || r.done) return;
+    const cd = document.getElementById('countdown');
+    if (cd) cd.textContent = String(r.lastTickSecond);
+  }
+
+  // ============================================================
+  //  UTILS
+  // ============================================================
+  function escapeHtml(s) {
+    return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]);
+  }
+
+  // First render
+  render();
+  </script>
+</body>
+</html>
