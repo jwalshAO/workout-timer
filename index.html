@@ -69,7 +69,7 @@
     return {
       exercises: seed.map(name => ({ id: uid(), name })),
       workouts: [],
-      settings: { voiceURI: null, rate: 1.0, beeps: true },
+      settings: { voiceURI: null, rate: 1.0, favoriteVoiceURIs: [] },
     };
   }
 
@@ -86,7 +86,7 @@
       return {
         exercises: data.exercises || [],
         workouts,
-        settings: { voiceURI: null, rate: 1.0, beeps: true, ...(data.settings || {}) },
+        settings: { voiceURI: null, rate: 1.0, favoriteVoiceURIs: [], ...(data.settings || {}) },
       };
     } catch {
       return seedDefaults();
@@ -116,11 +116,54 @@
   //  VOICE
   // ============================================================
   let voices = [];
+  // Voices the user is most likely to want — auto-starred on first run if available.
+  const RECOMMENDED_VOICE_NAMES = ['Lee', 'Evan', 'Zoe'];
+
+  function voiceQualityScore(v) {
+    const uri = (v.voiceURI || '').toLowerCase();
+    const name = (v.name || '').toLowerCase();
+    if (uri.includes('premium') || name.includes('premium')) return 3;
+    if (uri.includes('enhanced') || name.includes('enhanced')) return 2;
+    return 1;
+  }
+
+  function autoStarRecommended({ overwrite = false } = {}) {
+    if (!voices.length) return false;
+    if (!overwrite && state.settings.favoriteVoiceURIs.length > 0) return false;
+    const matches = [];
+    for (const target of RECOMMENDED_VOICE_NAMES) {
+      const targetLower = target.toLowerCase();
+      const candidates = voices.filter(v =>
+        v.lang.startsWith('en') &&
+        v.name.toLowerCase().includes(targetLower)
+      );
+      if (candidates.length) {
+        candidates.sort((a, b) => voiceQualityScore(b) - voiceQualityScore(a));
+        matches.push(candidates[0].voiceURI);
+      }
+    }
+    if (!matches.length) return false;
+    if (overwrite) {
+      state.settings.favoriteVoiceURIs = matches;
+    } else {
+      const existing = new Set(state.settings.favoriteVoiceURIs);
+      matches.forEach(uri => existing.add(uri));
+      state.settings.favoriteVoiceURIs = Array.from(existing);
+    }
+    if (!state.settings.voiceURI || !state.settings.favoriteVoiceURIs.includes(state.settings.voiceURI)) {
+      state.settings.voiceURI = state.settings.favoriteVoiceURIs[0];
+    }
+    persist();
+    return true;
+  }
+
   function loadVoices() {
     voices = window.speechSynthesis ? speechSynthesis.getVoices() : [];
-    // First-run smart default: prefer high-quality local English voices
+    // First-run: try to auto-star the user's recommended voices
+    autoStarRecommended();
+    // Fallback smart-default for the active voice if still none picked
     if (!state.settings.voiceURI && voices.length) {
-      const preferences = ['Samantha', 'Karen', 'Daniel', 'Moira', 'Tessa', 'Fiona', 'Alex', 'Aaron', 'Nicky', 'Allison'];
+      const preferences = ['Evan', 'Lee', 'Zoe', 'Samantha', 'Karen', 'Daniel', 'Moira', 'Tessa', 'Fiona', 'Alex'];
       let pick = null;
       for (const name of preferences) {
         pick = voices.find(v => v.lang.startsWith('en') && v.localService && v.name.includes(name));
@@ -133,7 +176,7 @@
         persist();
       }
     }
-    if (state.view === 'settings') render();
+    if (state.view === 'settings' || state.view === 'voiceLibrary') render();
   }
   if (window.speechSynthesis) {
     speechSynthesis.onvoiceschanged = loadVoices;
@@ -142,6 +185,10 @@
 
   function pickedVoice() {
     return voices.find(v => v.voiceURI === state.settings.voiceURI) || voices.find(v => v.default) || voices[0];
+  }
+
+  function favoriteVoices() {
+    return voices.filter(v => state.settings.favoriteVoiceURIs.includes(v.voiceURI));
   }
 
   function speak(text, { interrupt = false } = {}) {
@@ -259,6 +306,7 @@
       case 'builder': renderBuilder(app); break;
       case 'preview': renderPreview(app); break;
       case 'settings': renderSettings(app); break;
+      case 'voiceLibrary': renderVoiceLibrary(app); break;
       case 'run': renderRun(app); break;
     }
   }
@@ -681,34 +729,53 @@
     const wrap = document.createElement('div');
     wrap.className = 'px-4 pb-32 space-y-4';
 
-    const englishVoices = voices.filter(v => v.lang.startsWith('en'));
-    const otherVoices = voices.filter(v => !v.lang.startsWith('en'));
-    const sortedVoices = [...englishVoices, ...otherVoices];
+    const favs = favoriteVoices();
 
     const voiceCard = document.createElement('div');
     voiceCard.className = 'card p-4';
     voiceCard.innerHTML = `<label class="block text-xs font-semibold uppercase tracking-wide text-slate-500 mb-2">Voice</label>`;
-    const select = document.createElement('select');
-    select.className = 'w-full';
-    if (sortedVoices.length === 0) {
-      const opt = document.createElement('option');
-      opt.textContent = 'Loading voices…';
-      select.appendChild(opt);
+
+    if (voices.length === 0) {
+      const loading = document.createElement('p');
+      loading.className = 'text-sm text-slate-500';
+      loading.textContent = 'Loading voices…';
+      voiceCard.appendChild(loading);
+    } else if (favs.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'text-sm text-slate-600';
+      empty.innerHTML = `No favorite voices yet. Tap <span class="font-semibold">Manage Voices</span> below to star the ones you want.`;
+      voiceCard.appendChild(empty);
     } else {
-      sortedVoices.forEach(v => {
+      const select = document.createElement('select');
+      select.className = 'w-full';
+      favs.forEach(v => {
         const opt = document.createElement('option');
         opt.value = v.voiceURI;
-        opt.textContent = `${v.name} (${v.lang})${v.default ? ' — default' : ''}`;
+        opt.textContent = `${v.name} (${v.lang})`;
         if (v.voiceURI === state.settings.voiceURI) opt.selected = true;
         select.appendChild(opt);
       });
+      select.onchange = () => { state.settings.voiceURI = select.value; persist(); };
+      voiceCard.appendChild(select);
     }
-    select.onchange = () => { state.settings.voiceURI = select.value; persist(); };
-    voiceCard.appendChild(select);
+
+    const manageRow = document.createElement('div');
+    manageRow.className = 'flex items-center justify-between mt-3 gap-2';
+    const manageBtn = document.createElement('button');
+    manageBtn.className = 'text-sm font-semibold text-slate-900 underline';
+    manageBtn.textContent = 'Manage Voices';
+    manageBtn.onclick = () => setView('voiceLibrary');
+    const reloadBtn = document.createElement('button');
+    reloadBtn.className = 'text-sm font-semibold text-slate-500';
+    reloadBtn.textContent = 'Reload';
+    reloadBtn.onclick = () => { loadVoices(); render(); };
+    manageRow.appendChild(manageBtn);
+    manageRow.appendChild(reloadBtn);
+    voiceCard.appendChild(manageRow);
 
     const help = document.createElement('p');
     help.className = 'text-xs text-slate-500 mt-3 leading-relaxed';
-    help.innerHTML = `On iPhone, get higher-quality voices in <span class="font-medium">Settings → Accessibility → Spoken Content → Voices → English</span>. Download a <em>Premium</em> or <em>Enhanced</em> voice (e.g. Samantha Premium, Evan Premium), then return here and pick it. Note: Siri voices aren't available to web apps — Premium/Enhanced are the best you can get.`;
+    help.innerHTML = `Tip: if voices you just downloaded don't appear, fully close Safari (swipe up) and reopen — iOS caches the voice list when the page first loads.`;
     voiceCard.appendChild(help);
     wrap.appendChild(voiceCard);
 
@@ -753,6 +820,118 @@
 
     app.appendChild(wrap);
     app.appendChild(tabBar('settings'));
+  }
+
+  // ----- VOICE LIBRARY (manage favorites) -----
+  function renderVoiceLibrary(app) {
+    const reloadBtn = document.createElement('button');
+    reloadBtn.className = 'text-sm font-semibold text-slate-500 px-2';
+    reloadBtn.textContent = 'Reload';
+    reloadBtn.onclick = () => { loadVoices(); render(); };
+    app.appendChild(header('Manage Voices', {
+      back: () => setView('settings'),
+      right: reloadBtn,
+    }));
+
+    const wrap = document.createElement('div');
+    wrap.className = 'px-4 pb-32 space-y-4';
+
+    if (voices.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'card p-6 text-center text-slate-500';
+      empty.textContent = 'No voices available yet. Tap Reload, or fully close Safari and reopen.';
+      wrap.appendChild(empty);
+      app.appendChild(wrap);
+      return;
+    }
+
+    const detectCard = document.createElement('div');
+    detectCard.className = 'card p-4';
+    const detectBtn = document.createElement('button');
+    detectBtn.className = 'w-full btn-primary py-3 rounded-xl font-semibold';
+    detectBtn.textContent = 'Auto-star Lee, Evan & Zoe';
+    detectBtn.onclick = () => {
+      const found = autoStarRecommended({ overwrite: false });
+      if (!found && state.settings.favoriteVoiceURIs.length === 0) {
+        alert("None of Lee, Evan, or Zoe were found on this device. Download them in iOS Settings → Accessibility → Spoken Content → Voices → English, then tap Reload.");
+      }
+      render();
+    };
+    detectCard.appendChild(detectBtn);
+    const detectHelp = document.createElement('p');
+    detectHelp.className = 'text-xs text-slate-500 mt-2 leading-relaxed';
+    detectHelp.textContent = 'Quickly add the three recommended voices to your favorites if iOS exposes them.';
+    detectCard.appendChild(detectHelp);
+    wrap.appendChild(detectCard);
+
+    // Group voices by language; English first
+    const englishVoices = voices.filter(v => v.lang.startsWith('en'));
+    const otherLangs = {};
+    voices.filter(v => !v.lang.startsWith('en')).forEach(v => {
+      const langKey = v.lang.split('-')[0] || 'other';
+      otherLangs[langKey] = otherLangs[langKey] || [];
+      otherLangs[langKey].push(v);
+    });
+
+    function buildVoiceList(title, vs) {
+      if (!vs.length) return null;
+      const card = document.createElement('div');
+      card.className = 'card overflow-hidden';
+      const head = document.createElement('div');
+      head.className = 'px-4 pt-4 pb-2 text-xs font-semibold uppercase tracking-wide text-slate-500';
+      head.textContent = title;
+      card.appendChild(head);
+      const sorted = [...vs].sort((a, b) => {
+        const qa = voiceQualityScore(a), qb = voiceQualityScore(b);
+        if (qa !== qb) return qb - qa;
+        return a.name.localeCompare(b.name);
+      });
+      sorted.forEach(v => {
+        const isFav = state.settings.favoriteVoiceURIs.includes(v.voiceURI);
+        const row = document.createElement('button');
+        row.className = 'row w-full text-left';
+        const q = voiceQualityScore(v);
+        const qLabel = q === 3 ? 'Premium' : (q === 2 ? 'Enhanced' : '');
+        const qBadge = qLabel ? `<span class="pill bg-slate-100 text-slate-700 ml-2">${qLabel}</span>` : '';
+        row.innerHTML = `
+          <span class="${isFav ? 'text-amber-500' : 'text-slate-300'}" style="font-size:1.4rem; line-height:1;">${isFav ? '★' : '☆'}</span>
+          <div class="flex-1 min-w-0">
+            <div class="font-medium truncate">${escapeHtml(v.name)} ${qBadge}</div>
+            <div class="text-xs text-slate-500">${v.lang}${v.localService ? '' : ' · cloud'}</div>
+          </div>
+        `;
+        row.onclick = () => {
+          const set = new Set(state.settings.favoriteVoiceURIs);
+          if (set.has(v.voiceURI)) {
+            set.delete(v.voiceURI);
+            // If we just removed the active voice, fall back to first remaining favorite
+            if (state.settings.voiceURI === v.voiceURI) {
+              const next = Array.from(set)[0] || null;
+              state.settings.voiceURI = next;
+            }
+          } else {
+            set.add(v.voiceURI);
+            // Auto-select if no voice currently chosen
+            if (!state.settings.voiceURI) state.settings.voiceURI = v.voiceURI;
+          }
+          state.settings.favoriteVoiceURIs = Array.from(set);
+          persist();
+          render();
+        };
+        card.appendChild(row);
+      });
+      return card;
+    }
+
+    const enCard = buildVoiceList('English', englishVoices);
+    if (enCard) wrap.appendChild(enCard);
+
+    Object.keys(otherLangs).sort().forEach(lang => {
+      const card = buildVoiceList(lang.toUpperCase(), otherLangs[lang]);
+      if (card) wrap.appendChild(card);
+    });
+
+    app.appendChild(wrap);
   }
 
   // ============================================================
