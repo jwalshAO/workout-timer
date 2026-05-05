@@ -734,17 +734,19 @@
     testBtn.textContent = 'Test Voice';
     testBtn.onclick = () => {
       ensureAudio();
-      // End-of-work countdown leading into rest
-      speak('Three', { interrupt: true });
-      setTimeout(() => speak('Two', { interrupt: true }), 1000);
-      setTimeout(() => speak('One', { interrupt: true }), 2000);
-      setTimeout(() => speak('Up next, squats'), 3000);
-      // (silent rest happens — short demo gap)
-      // End-of-rest preamble + countdown leading into work
-      setTimeout(() => speak('Up next, pushups, starting in', { interrupt: true }), 6000);
-      setTimeout(() => speak('Three', { interrupt: true }), 8000);
-      setTimeout(() => speak('Two', { interrupt: true }), 9000);
-      setTimeout(() => speak('One', { interrupt: true }), 10000);
+      // End-of-work countdown
+      speak('Ending in', { interrupt: true });
+      setTimeout(() => speak('Three', { interrupt: true }), 1000);
+      setTimeout(() => speak('Two', { interrupt: true }), 2000);
+      setTimeout(() => speak('One', { interrupt: true }), 3000);
+      // Rest begins (silent for 3 sec), then "Up next, squats"
+      setTimeout(() => speak('Up next, squats', { interrupt: true }), 7000);
+      // (silent rest)
+      // End-of-rest preamble + countdown leading into next work
+      setTimeout(() => speak('Squats, in', { interrupt: true }), 11000);
+      setTimeout(() => speak('Three', { interrupt: true }), 12000);
+      setTimeout(() => speak('Two', { interrupt: true }), 13000);
+      setTimeout(() => speak('One', { interrupt: true }), 14000);
     };
     testCard.appendChild(testBtn);
     wrap.appendChild(testCard);
@@ -762,12 +764,12 @@
     const N = workout.exerciseIds.length;
     const C = workout.cycles;
 
-    // 5-second pre-roll before the very first exercise
-    // ("Up next, X, starting in" + spoken 3-2-1 countdown)
+    // 15-second pre-roll before the very first exercise
+    // ("Starting with X, in 15 seconds" + silence + "Starting in 3, 2, 1")
     phases.push({
       kind: 'preRoll',
       nextExerciseId: workout.exerciseIds[0],
-      duration: 5,
+      duration: 15,
       cycle: 1,
       idxInCycle: 1,
     });
@@ -817,7 +819,7 @@
       phaseEnd: 0,
       paused: false,
       pausedRemaining: 0,
-      announced: new Set(['m5']), // pre-roll preamble is fired below in user gesture
+      announced: new Set(['m_open']), // opening "Starting with X" is fired below in user gesture
       done: false,
       lastTickSecond: -1,
       timer: null,
@@ -826,11 +828,11 @@
     requestWakeLock();
     ensureAudio();
 
-    // Fire first announcement during the user-gesture (required to unlock iOS audio)
+    // Fire opening announcement during the user-gesture (required to unlock iOS audio)
     const first = phases[0];
-    speak(`Up next, ${exerciseName(first.nextExerciseId)}, starting in`, { interrupt: true });
+    speak(`Starting with ${exerciseName(first.nextExerciseId)}, in 15 seconds`, { interrupt: true });
 
-    // Initialise first phase WITHOUT clearing the pre-marked m5 flag
+    // Initialise first phase WITHOUT clearing the pre-marked m_open flag
     state.run.phaseStart = performance.now();
     state.run.phaseEnd = state.run.phaseStart + first.duration * 1000;
     state.run.lastTickSecond = -1;
@@ -859,13 +861,29 @@
     const remainingSec = Math.max(0, Math.ceil(remainingMs / 1000));
     const p = r.phases[r.phaseIdx];
 
-    // 5-sec mark: preamble for non-work phases ("Up next, X, starting in")
-    if (remainingSec === 5 && !r.announced.has('m5') && p.duration >= 5
-        && (p.kind === 'preRoll' || p.kind === 'rest' || p.kind === 'cycleRest')) {
-      r.announced.add('m5');
-      speak(`Up next, ${exerciseName(p.nextExerciseId)}, starting in`, { interrupt: true });
+    const elapsedSec = p.duration - remainingSec;
+
+    // T=3 of rest/cycleRest: "Up next, [next exercise]"
+    // (3-second silent wait at the start of every rest, then this announcement)
+    if (elapsedSec === 3 && !r.announced.has('m_upnext') && p.duration >= 8
+        && (p.kind === 'rest' || p.kind === 'cycleRest')) {
+      r.announced.add('m_upnext');
+      speak(`Up next, ${exerciseName(p.nextExerciseId)}`, { interrupt: true });
     }
-    // 3, 2, 1: spoken countdown for ALL phase kinds, paced 1 second apart
+
+    // 4-sec-remaining mark: preamble (kind-specific)
+    if (remainingSec === 4 && !r.announced.has('m4') && p.duration >= 5) {
+      r.announced.add('m4');
+      if (p.kind === 'preRoll') {
+        speak('Starting in', { interrupt: true });
+      } else if (p.kind === 'work') {
+        speak('Ending in', { interrupt: true });
+      } else {
+        // rest, cycleRest
+        speak(`${exerciseName(p.nextExerciseId)}, in`, { interrupt: true });
+      }
+    }
+    // 3, 2, 1: spoken countdown, paced 1 second apart, for ALL phase kinds
     if (remainingSec === 3 && !r.announced.has('m3') && p.duration >= 4) {
       r.announced.add('m3');
       speak('Three', { interrupt: true });
@@ -886,22 +904,12 @@
 
     if (remainingMs <= 0) {
       const nextIdx = r.phaseIdx + 1;
-
       if (nextIdx >= r.phases.length) {
         finishRun();
       } else {
-        const next = r.phases[nextIdx];
-        // After end-of-work: announce what comes next (rest pauses are silent
-        // until their own 5-sec preamble at the end).
-        if (p.kind === 'work') {
-          if (next.kind === 'rest') {
-            speak(`Up next, ${exerciseName(next.nextExerciseId)}`);
-          } else if (next.kind === 'cycleRest') {
-            speak(`Rest for ${next.duration} seconds`);
-          }
-        }
-        // preRoll/rest/cycleRest → work: silent transition (the spoken "One"
-        // we just heard at remaining=1 IS the go signal; work begins now).
+        // Silent transition for every phase boundary — each phase announces
+        // its own milestones from inside (rest does its 3-sec wait + "Up next"
+        // at elapsed=3, work does "Ending in 3,2,1" at the end, etc.).
         startPhase(nextIdx);
       }
     }
@@ -912,7 +920,8 @@
     if (!r) return;
     r.done = true;
     if (r.timer) { clearInterval(r.timer); r.timer = null; }
-    speak('Workout complete. Nice work.', { interrupt: true });
+    // No interrupt: queue after the final "One" so the countdown isn't cut off.
+    speak('Workout complete. Nice work.');
     releaseWakeLock();
     render();
   }
